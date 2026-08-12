@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		3F924ABA302218E2000647B7 /* GoogleMaps in Frameworks */ = {isa = PBXBuildFile; productRef = 3F924AB9302218E2000647B7 /* GoogleMaps */; };
+		3FFB880B3025F55D0001FAFA /* FITSwiftSDK in Frameworks */ = {isa = PBXBuildFile; productRef = 3FFB880A3025F55D0001FAFA /* FITSwiftSDK */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -57,6 +58,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				3F924ABA302218E2000647B7 /* GoogleMaps in Frameworks */,
+				3FFB880B3025F55D0001FAFA /* FITSwiftSDK in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -126,6 +128,7 @@
 			name = klevmapp;
 			packageProductDependencies = (
 				3F924AB9302218E2000647B7 /* GoogleMaps */,
+				3FFB880A3025F55D0001FAFA /* FITSwiftSDK */,
 			);
 			productName = klevmapp;
 			productReference = 3F924A8C30220A84000647B7 /* klevmapp.app */;
@@ -189,6 +192,11 @@
 				TargetAttributes = {
 					3F924A8B30220A84000647B7 = {
 						CreatedOnToolsVersion = 16.4;
+						SystemCapabilities = {
+							com.apple.BackgroundModes = {
+								enabled = 1;
+							};
+						};
 					};
 					3F924A9930220A86000647B7 = {
 						CreatedOnToolsVersion = 16.4;
@@ -211,6 +219,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				3F924AB730220B33000647B7 /* XCRemoteSwiftPackageReference "ios-maps-sdk" */,
+				3FFB88093025F44C0001FAFA /* XCRemoteSwiftPackageReference "fit-swift-sdk" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 3F924A8D30220A84000647B7 /* Products */;
@@ -415,8 +424,11 @@
 				DEVELOPMENT_TEAM = 5TV3R64KK4;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = klevmapp/CustomInfo.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "We need your location to record tours in the background.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "We need your location to show where you are on the map.";
+				INFOPLIST_KEY_UIBackgroundModes = location;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -446,6 +458,7 @@
 				DEVELOPMENT_TEAM = 5TV3R64KK4;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = klevmapp/CustomInfo.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "We need your location to show where you are on the map.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -586,6 +599,14 @@
 				minimumVersion = 10.15.0;
 			};
 		};
+		3FFB88093025F44C0001FAFA /* XCRemoteSwiftPackageReference "fit-swift-sdk" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/garmin/fit-swift-sdk.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 21.212.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -593,6 +614,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 3F924AB730220B33000647B7 /* XCRemoteSwiftPackageReference "ios-maps-sdk" */;
 			productName = GoogleMaps;
+		};
+		3FFB880A3025F55D0001FAFA /* FITSwiftSDK */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 3FFB88093025F44C0001FAFA /* XCRemoteSwiftPackageReference "fit-swift-sdk" */;
+			productName = FITSwiftSDK;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
