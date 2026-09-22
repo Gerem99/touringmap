@@ -35,6 +35,7 @@ struct MapPin: Equatable {
 enum TransportMode: String, CaseIterable, Identifiable {
     case none = "None"
     case driving = "driving"
+    case parkAndWalk = "park_and_walk"
     case walking = "walking"
     case cycling = "cycling"
 
@@ -44,6 +45,7 @@ enum TransportMode: String, CaseIterable, Identifiable {
         switch self {
         case .none: return "xmark"
         case .driving: return "car.fill"
+        case .parkAndWalk: return "figure.walk.arrival" // Shows a person arriving (looks like a park and walk)
         case .walking: return "figure.walk"
         case .cycling: return "bicycle"
         }
@@ -56,6 +58,7 @@ enum TransportMode: String, CaseIterable, Identifiable {
         switch self {
         case .none: return nil
         case .driving: return "auto"
+        case .parkAndWalk: return "auto" // Initially auto, we manually branch it
         case .walking: return "pedestrian"
         case .cycling: return "bicycle"
         }
@@ -126,9 +129,25 @@ struct ValhallaResponse: Decodable {
             let length: Double
             let time: Double
             let begin_shape_index: Int
+            let type: Int?
             
             enum CodingKeys: String, CodingKey {
-                case instruction, length, time, begin_shape_index
+                case instruction, length, time, begin_shape_index, type
+            }
+            
+            var systemImageName: String {
+                guard let t = type else { return "arrow.up" }
+                switch t {
+                case 4, 5, 6: return "mappin.circle.fill"
+                case 9, 18, 20, 23: return "arrow.up.right"
+                case 10, 11: return "arrow.turn.up.right"
+                case 12: return "arrow.uturn.right"
+                case 13: return "arrow.uturn.left"
+                case 14, 15: return "arrow.turn.up.left"
+                case 16, 19, 21, 24: return "arrow.up.left"
+                case 26, 27: return "arrow.2.squarepath"
+                default: return "arrow.up"
+                }
             }
         }
         struct Leg: Decodable {
@@ -143,6 +162,40 @@ struct ValhallaResponse: Decodable {
     }
     let trip: Trip
     let alternates: [Alternate]?
+}
+
+struct OSRMResponse: Decodable {
+    struct Route: Decodable {
+        struct Leg: Decodable {
+            struct Step: Decodable {
+                struct Maneuver: Decodable {
+                    let type: String?
+                    let modifier: String?
+                }
+                let maneuver: Maneuver?
+                let name: String?
+                let distance: Double
+                let duration: Double
+                let geometry: GeoJSONGeometry?
+                
+                struct GeoJSONGeometry: Decodable {
+                    let coordinates: [[Double]]
+                }
+            }
+            let steps: [Step]?
+            let distance: Double
+            let duration: Double
+        }
+        struct Geometry: Decodable {
+            let coordinates: [[Double]]
+        }
+        let legs: [Leg]
+        let distance: Double
+        let duration: Double
+        let geometry: Geometry?
+    }
+    let code: String
+    let routes: [Route]
 }
 
 // MARK: - Elevation Models
@@ -165,6 +218,7 @@ struct RouteOption: Identifiable {
     let durationSeconds: Double
 }
 
+@MainActor
 final class RoutingManager: ObservableObject {
     @Published private(set) var alternateRoutes: [RouteOption] = []
     @Published var activeRouteIndex = 0 {
@@ -192,8 +246,9 @@ final class RoutingManager: ObservableObject {
     }
 
     @Published private(set) var elevationProfile: [ElevationPoint] = []
-    @Published private(set) var maneuversOld: [ValhallaResponse.Trip.Maneuver] = [] // keep to avoid breaking any stray references
     @Published private(set) var totalAscentMeters: Double?
+    @Published private(set) var remainingDistanceMeters: Double?
+    @Published private(set) var remainingDurationSeconds: Double?
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
 
@@ -214,8 +269,110 @@ final class RoutingManager: ObservableObject {
         activeRouteIndex = 0
         elevationProfile = []
         totalAscentMeters = nil
+        remainingDistanceMeters = nil
+        remainingDurationSeconds = nil
         isLoading = false
         errorMessage = nil
+    }
+
+    func updateProgress(userLocation: CLLocation) {
+        let coords = routeCoordinates
+        guard coords.count >= 2,
+              let totalDist = distanceMeters,
+              let totalDuration = durationSeconds,
+              totalDist > 0 else {
+            remainingDistanceMeters = nil
+            remainingDurationSeconds = nil
+            return
+        }
+        
+        // Find closest point along the route polyline
+        var minDistance = Double.infinity
+        var closestIndex = 0
+        
+        for (i, coord) in coords.enumerated() {
+            let loc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+            let d = userLocation.distance(from: loc)
+            if d < minDistance {
+                minDistance = d
+                closestIndex = i
+            }
+        }
+        
+        // If user is within reasonable corridor of the route (< 500m)
+        if minDistance < 500 {
+            var remainingDist: Double = 0
+            if closestIndex < coords.count - 1 {
+                for i in closestIndex..<(coords.count - 1) {
+                    let p1 = CLLocation(latitude: coords[i].latitude, longitude: coords[i].longitude)
+                    let p2 = CLLocation(latitude: coords[i+1].latitude, longitude: coords[i+1].longitude)
+                    remainingDist += p1.distance(from: p2)
+                }
+            }
+            
+            // Check arrival proximity to destination
+            if let dest = coords.last {
+                let destLoc = CLLocation(latitude: dest.latitude, longitude: dest.longitude)
+                if userLocation.distance(from: destLoc) < 30 {
+                    remainingDist = 0
+                }
+            }
+            
+            let clampedRemainingDist = max(0, min(remainingDist, totalDist))
+            let fraction = clampedRemainingDist / totalDist
+            let remainingDuration = max(0, totalDuration * fraction)
+            
+            self.remainingDistanceMeters = clampedRemainingDist
+            self.remainingDurationSeconds = remainingDuration
+        }
+    }
+
+    private static var routeCache: [String: [RouteOption]] = [:]
+    private static var elevationCache: [String: [ElevationPoint]] = [:]
+
+    private static func makeRequest(url: URL, timeout: TimeInterval = 8.0) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        request.cachePolicy = .useProtocolCachePolicy
+        request.setValue("Klevmapp/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+        return request
+    }
+
+    private static func routeCacheKey(mode: TransportMode, locations: [CLLocationCoordinate2D]) -> String {
+        let locs = locations.map { String(format: "%.4f,%.4f", $0.latitude, $0.longitude) }.joined(separator: ":")
+        return "\(mode.rawValue)_\(locs)"
+    }
+
+    private func fetchRouteOptions(mode: TransportMode, locations: [CLLocationCoordinate2D]) async throws -> [RouteOption] {
+        guard let costing = mode.costing else { throw RouteError.noRoute }
+        let key = Self.routeCacheKey(mode: mode, locations: locations)
+        
+        // 1. Check in-memory route cache (instant in poor coverage)
+        if let cached = Self.routeCache[key], !cached.isEmpty {
+            return cached
+        }
+        
+        // 2. Try Valhalla first
+        do {
+            let options = try await fetchValhallaOptions(costing: costing, locations: locations)
+            Self.routeCache[key] = options
+            return options
+        } catch {
+            guard !Task.isCancelled else { throw error }
+            // 3. Fallback to OSRM
+            do {
+                let options = try await fetchOSRMOptions(mode: mode, locations: locations)
+                Self.routeCache[key] = options
+                return options
+            } catch {
+                // If network failed but we have any older cache for these endpoints, return it
+                if let cached = Self.routeCache[key] {
+                    return cached
+                }
+                throw error
+            }
+        }
     }
 
     func fetchRoute(mode: TransportMode, locations: [CLLocationCoordinate2D]) {
@@ -223,7 +380,7 @@ final class RoutingManager: ObservableObject {
         // after a newer one.
         task?.cancel()
 
-        guard let costing = mode.costing else {
+        guard mode.costing != nil else {
             clear()
             return
         }
@@ -231,58 +388,226 @@ final class RoutingManager: ObservableObject {
             clear()
             return
         }
-        guard let url = Self.makeURL(costing: costing, locations: locations) else {
-            errorMessage = "Could not build the route request."
-            return
-        }
 
         isLoading = true
         errorMessage = nil
 
         task = Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                guard !Task.isCancelled else { return }
-
-                guard let http = response as? HTTPURLResponse else {
-                    throw URLError(.badServerResponse)
-                }
-                guard (200..<300).contains(http.statusCode) else {
-                    throw RouteError.server(status: http.statusCode)
-                }
-
-                let decoded = try JSONDecoder().decode(ValhallaResponse.self, from: data)
-                
-                var options: [RouteOption] = []
-                let trips = [decoded.trip] + (decoded.alternates?.map { $0.trip } ?? [])
-                
-                for trip in trips {
-                    let shape = trip.legs.flatMap {
-                        Polyline.decode($0.shape, precision: 1e6)
+                if mode == .parkAndWalk {
+                    // Step 1: Auto Route
+                    let autoOptions = try await self.fetchRouteOptions(mode: .driving, locations: locations)
+                    guard let primaryAuto = autoOptions.first else { throw RouteError.noRoute }
+                    guard let parkingCoord = primaryAuto.coordinates.last else { throw RouteError.noRoute }
+                    
+                    // Step 2: Pedestrian Route from Parking to final destination
+                    let pedestrianOptions = try await self.fetchRouteOptions(mode: .walking, locations: [parkingCoord, locations.last!])
+                    guard let primaryPedestrian = pedestrianOptions.first else { throw RouteError.noRoute }
+                    
+                    // Step 3: Combine
+                    let combinedCoordinates = primaryAuto.coordinates + primaryPedestrian.coordinates
+                    
+                    let parkManeuver = ValhallaResponse.Trip.Maneuver(
+                        id: UUID(),
+                        instruction: "Park your car and continue on foot",
+                        length: 0,
+                        time: 0,
+                        begin_shape_index: primaryAuto.coordinates.count - 1,
+                        type: 4 // destination icon
+                    )
+                    
+                    let adjustedPedestrianManeuvers = primaryPedestrian.maneuvers.map { m -> ValhallaResponse.Trip.Maneuver in
+                        return ValhallaResponse.Trip.Maneuver(
+                            id: UUID(),
+                            instruction: m.instruction,
+                            length: m.length,
+                            time: m.time,
+                            begin_shape_index: m.begin_shape_index + primaryAuto.coordinates.count,
+                            type: m.type
+                        )
                     }
-                    if !shape.isEmpty {
-                        options.append(RouteOption(
-                            coordinates: shape,
-                            maneuvers: trip.legs.flatMap { $0.maneuvers ?? [] },
-                            distanceMeters: trip.summary.length * 1000,
-                            durationSeconds: trip.summary.time
-                        ))
-                    }
+                    
+                    let combinedManeuvers = primaryAuto.maneuvers + [parkManeuver] + adjustedPedestrianManeuvers
+                    
+                    let combinedOption = RouteOption(
+                        coordinates: combinedCoordinates,
+                        maneuvers: combinedManeuvers,
+                        distanceMeters: primaryAuto.distanceMeters + primaryPedestrian.distanceMeters,
+                        durationSeconds: primaryAuto.durationSeconds + primaryPedestrian.durationSeconds
+                    )
+                    
+                    guard !Task.isCancelled else { return }
+                    self.alternateRoutes = [combinedOption]
+                    self.activeRouteIndex = 0
+                    self.isLoading = false
+                    
+                } else {
+                    let options = try await self.fetchRouteOptions(mode: mode, locations: locations)
+                    
+                    guard !Task.isCancelled else { return }
+                    self.alternateRoutes = options
+                    self.activeRouteIndex = 0 // Setting this will trigger fetchElevation
+                    self.isLoading = false
                 }
-                
-                guard !options.isEmpty else { throw RouteError.noRoute }
-
-                guard let self, !Task.isCancelled else { return }
-                self.alternateRoutes = options
-                self.activeRouteIndex = 0 // Setting this will trigger fetchElevation
-                self.isLoading = false
             } catch {
                 // A cancelled request was replaced on purpose — not an error.
-                guard let self, !Task.isCancelled, !error.isCancellation else { return }
-                self.clear()
+                guard !Task.isCancelled, !error.isCancellation else { return }
+                self.isLoading = false
                 self.errorMessage = RouteError.describe(error)
+                if self.alternateRoutes.isEmpty {
+                    self.clear()
+                }
             }
         }
+    }
+
+    private func fetchValhallaOptions(costing: String, locations: [CLLocationCoordinate2D]) async throws -> [RouteOption] {
+        guard let url = Self.makeURL(costing: costing, locations: locations) else {
+            throw URLError(.badURL)
+        }
+        
+        let request = Self.makeRequest(url: url, timeout: 8.0)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw RouteError.server(status: http.statusCode)
+        }
+
+        let decoded = try JSONDecoder().decode(ValhallaResponse.self, from: data)
+        
+        var options: [RouteOption] = []
+        let trips = [decoded.trip] + (decoded.alternates?.map { $0.trip } ?? [])
+        
+        for trip in trips {
+            let shape = trip.legs.flatMap {
+                Polyline.decode($0.shape, precision: 1e6)
+            }
+            if !shape.isEmpty {
+                options.append(RouteOption(
+                    coordinates: shape,
+                    maneuvers: trip.legs.flatMap { $0.maneuvers ?? [] },
+                    distanceMeters: trip.summary.length * 1000,
+                    durationSeconds: trip.summary.time
+                ))
+            }
+        }
+        
+        guard !options.isEmpty else { throw RouteError.noRoute }
+        return options
+    }
+
+    private func fetchOSRMOptions(mode: TransportMode, locations: [CLLocationCoordinate2D]) async throws -> [RouteOption] {
+        let profile: String
+        switch mode {
+        case .walking: profile = "routed-foot"
+        case .cycling: profile = "routed-bike"
+        default: profile = "routed-car"
+        }
+        
+        let coordsString = locations.map { "\($0.longitude),\($0.latitude)" }.joined(separator: ";")
+        guard let url = URL(string: "https://routing.openstreetmap.de/\(profile)/route/v1/driving/\(coordsString)?overview=full&geometries=geojson&steps=true&alternatives=true") else {
+            throw URLError(.badURL)
+        }
+        
+        let request = Self.makeRequest(url: url, timeout: 12.0)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw RouteError.server(status: (response as? HTTPURLResponse)?.statusCode ?? -1)
+        }
+        
+        let decoded = try JSONDecoder().decode(OSRMResponse.self, from: data)
+        guard decoded.code == "Ok", !decoded.routes.isEmpty else {
+            throw RouteError.noRoute
+        }
+        
+        var options: [RouteOption] = []
+        for route in decoded.routes {
+            var coords: [CLLocationCoordinate2D] = []
+            if let geoCoords = route.geometry?.coordinates {
+                coords = geoCoords.compactMap { pair in
+                    guard pair.count >= 2 else { return nil }
+                    return CLLocationCoordinate2D(latitude: pair[1], longitude: pair[0])
+                }
+            }
+            
+            var maneuvers: [ValhallaResponse.Trip.Maneuver] = []
+            var currentShapeIndex = 0
+            
+            for leg in route.legs {
+                if let steps = leg.steps {
+                    for step in steps {
+                        let (instruction, vType) = Self.makeOSRMInstruction(maneuver: step.maneuver, name: step.name)
+                        let maneuver = ValhallaResponse.Trip.Maneuver(
+                            id: UUID(),
+                            instruction: instruction,
+                            length: step.distance / 1000.0,
+                            time: step.duration,
+                            begin_shape_index: currentShapeIndex,
+                            type: vType
+                        )
+                        maneuvers.append(maneuver)
+                        if let stepCoords = step.geometry?.coordinates {
+                            currentShapeIndex += stepCoords.count
+                        }
+                    }
+                }
+            }
+            
+            if !coords.isEmpty {
+                options.append(RouteOption(
+                    coordinates: coords,
+                    maneuvers: maneuvers,
+                    distanceMeters: route.distance,
+                    durationSeconds: route.duration
+                ))
+            }
+        }
+        
+        guard !options.isEmpty else { throw RouteError.noRoute }
+        return options
+    }
+
+    private static func makeOSRMInstruction(maneuver: OSRMResponse.Route.Leg.Step.Maneuver?, name: String?) -> (String, Int) {
+        let type = maneuver?.type ?? ""
+        let modifier = maneuver?.modifier ?? ""
+        let street = (name?.isEmpty == false) ? " onto \(name!)" : ""
+        
+        var instruction = "Continue"
+        var valhallaType = 0
+        
+        if type == "depart" {
+            instruction = "Head \(modifier)" + street
+            valhallaType = 1
+        } else if type == "arrive" {
+            instruction = "You have arrived at your destination"
+            valhallaType = 4
+        } else if type == "turn" {
+            if modifier.contains("left") {
+                instruction = "Turn left" + street
+                valhallaType = 15
+            } else if modifier.contains("right") {
+                instruction = "Turn right" + street
+                valhallaType = 10
+            } else if modifier.contains("uturn") {
+                instruction = "Make a U-turn" + street
+                valhallaType = 12
+            } else {
+                instruction = "Turn \(modifier)" + street
+                valhallaType = 10
+            }
+        } else if type == "new name" || type == "continue" {
+            instruction = "Continue" + street
+            valhallaType = 8
+        } else {
+            instruction = "\(type.capitalized) \(modifier)" + street
+            valhallaType = 0
+        }
+        return (instruction.trimmingCharacters(in: .whitespaces), valhallaType)
     }
 
     private func fetchElevation(for route: [CLLocationCoordinate2D]) {
@@ -290,8 +615,8 @@ final class RoutingManager: ObservableObject {
         elevationProfile = []
         totalAscentMeters = nil
         
-        // Sample max 50 points to avoid URL length limits
-        let sampleCount = min(50, route.count)
+        // Sample 25 points to cut data transfer by 50% while preserving smoothness
+        let sampleCount = min(25, route.count)
         guard sampleCount > 0 else { return }
         
         let step = Double(route.count - 1) / Double(max(1, sampleCount - 1))
@@ -301,22 +626,29 @@ final class RoutingManager: ObservableObject {
             sampledCoords.append(route[index])
         }
         
-        let lats = sampledCoords.map { String($0.latitude) }.joined(separator: ",")
-        let lons = sampledCoords.map { String($0.longitude) }.joined(separator: ",")
+        let lats = sampledCoords.map { String(format: "%.4f", $0.latitude) }.joined(separator: ",")
+        let lons = sampledCoords.map { String(format: "%.4f", $0.longitude) }.joined(separator: ",")
+        let cacheKey = "\(lats)|\(lons)"
+        
+        if let cached = Self.elevationCache[cacheKey] {
+            self.elevationProfile = cached
+            calculateTotalAscent(from: cached)
+            return
+        }
         
         guard let url = URL(string: "https://api.open-meteo.com/v1/elevation?latitude=\(lats)&longitude=\(lons)") else { return }
         
         elevationTask = Task { @MainActor [weak self] in
             do {
-                let (data, response) = try await URLSession.shared.data(from: url)
+                let request = Self.makeRequest(url: url, timeout: 8.0)
+                let (data, response) = try await URLSession.shared.data(for: request)
                 guard !Task.isCancelled else { return }
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
                 
                 let decoded = try JSONDecoder().decode(ElevationResponse.self, from: data)
-                
                 guard let self, !Task.isCancelled else { return }
                 
-                // 1. Smooth the data (3-point moving average)
+                // Smooth the data (3-point moving average)
                 let rawElevs = decoded.elevation
                 var smoothedElevs: [Double] = []
                 for i in 0..<rawElevs.count {
@@ -327,15 +659,6 @@ final class RoutingManager: ObservableObject {
                     smoothedElevs.append(sum / Double(end - start + 1))
                 }
                 
-                // 2. Calculate Total Ascent
-                var ascent = 0.0
-                for i in 1..<smoothedElevs.count {
-                    let diff = smoothedElevs[i] - smoothedElevs[i-1]
-                    if diff > 0 { ascent += diff }
-                }
-                self.totalAscentMeters = ascent
-                
-                // 3. Create graph points
                 var points: [ElevationPoint] = []
                 let totalDist = self.distanceMeters ?? 0
                 for (i, elev) in smoothedElevs.enumerated() {
@@ -343,11 +666,22 @@ final class RoutingManager: ObservableObject {
                     points.append(ElevationPoint(distance: totalDist * fraction, elevation: elev))
                 }
                 
+                Self.elevationCache[cacheKey] = points
                 self.elevationProfile = points
+                self.calculateTotalAscent(from: points)
             } catch {
-                // Ignore elevation errors, just don't show the graph
+                // Keep UI smooth even in poor coverage
             }
         }
+    }
+
+    private func calculateTotalAscent(from points: [ElevationPoint]) {
+        var ascent = 0.0
+        for i in 1..<points.count {
+            let diff = points[i].elevation - points[i-1].elevation
+            if diff > 0 { ascent += diff }
+        }
+        self.totalAscentMeters = ascent
     }
 
     private static func makeURL(costing: String,
@@ -432,17 +766,27 @@ struct CurrentWeather: Codable {
     let wind_direction_10m: Double?
 }
 
+@MainActor
 final class WeatherManager: ObservableObject {
     @Published private(set) var pinWeather: WeatherData?
     @Published private(set) var windGrid: [WeatherData] = []   // 9 points
-    @Published private(set) var errorMessage: String?
+    /// The pin's weather could not be loaded, even after retrying. Shown in
+    /// the info card with a retry button rather than in the red status banner,
+    /// which is for problems that stop routing.
+    @Published private(set) var pinWeatherFailed = false
+
+    /// Last pin asked for, so the card's retry button can ask again.
+    private var pinCoordinate: CLLocationCoordinate2D?
 
     private var pinTask: Task<Void, Never>?
     private var gridTask: Task<Void, Never>?
 
-    /// Panning fires `idleAt` constantly; without this the app would hammer
-    /// Open-Meteo and get rate-limited.
-    private let gridDebounce = Duration.milliseconds(400)
+    // In-memory caches to minimize data consumption in poor coverage
+    private var pinWeatherCache: [String: (data: WeatherData, timestamp: Date)] = [:]
+    private var lastGridCenter: CLLocationCoordinate2D?
+    private var lastGridTime: Date = .distantPast
+
+    private let gridDebounce = Duration.milliseconds(1200)
 
     deinit {
         pinTask?.cancel()
@@ -450,25 +794,50 @@ final class WeatherManager: ObservableObject {
     }
 
     func clearPinWeather() {
+        pinTask?.cancel()
         pinWeather = nil
+        pinWeatherFailed = false
+        pinCoordinate = nil
+    }
+
+    func retryPinWeather() {
+        guard let coordinate = pinCoordinate else { return }
+        fetchPinWeather(coordinate: coordinate)
     }
 
     func fetchPinWeather(coordinate: CLLocationCoordinate2D) {
         pinTask?.cancel()
-        let query = "latitude=\(coordinate.latitude)&longitude=\(coordinate.longitude)"
+        pinCoordinate = coordinate
+        pinWeatherFailed = false
+        let cacheKey = String(format: "%.3f,%.3f", coordinate.latitude, coordinate.longitude)
+        
+        // Return cached pin weather if fetched within last 20 minutes (0 network bytes)
+        if let cached = pinWeatherCache[cacheKey], Date().timeIntervalSince(cached.timestamp) < 1200 {
+            self.pinWeather = cached.data
+            return
+        }
+        
+        let query = "latitude=\(String(format: "%.4f", coordinate.latitude))&longitude=\(String(format: "%.4f", coordinate.longitude))"
         guard let url = URL(string: "https://api.open-meteo.com/v1/forecast?\(query)"
                             + "&current=temperature_2m,wind_speed_10m,wind_direction_10m"
-                            + "&hourly=temperature_2m,weathercode,wind_speed_10m,wind_direction_10m&forecast_hours=24") else { return }
+                            + "&hourly=temperature_2m,weathercode,wind_speed_10m,wind_direction_10m&forecast_hours=24"
+                            // Hourly times in the pin's local time; without this they are
+                            // UTC, and every label was 3 hours early in Egypt.
+                            + "&timezone=auto") else { return }
 
         pinTask = Task { @MainActor [weak self] in
             do {
-                let decoded: WeatherData = try await Self.load(url)
+                let decoded: WeatherData = try await Self.loadRetrying(url)
                 guard let self, !Task.isCancelled else { return }
+                self.pinWeatherCache[cacheKey] = (decoded, Date())
                 self.pinWeather = decoded
-                self.errorMessage = nil
             } catch {
                 guard let self, !Task.isCancelled, !error.isCancellation else { return }
-                self.errorMessage = "Could not load weather for this pin."
+                if let cached = self.pinWeatherCache[cacheKey] {
+                    self.pinWeather = cached.data
+                } else {
+                    self.pinWeatherFailed = true
+                }
             }
         }
     }
@@ -477,11 +846,21 @@ final class WeatherManager: ObservableObject {
         gridTask?.cancel()
         guard coords.count == 9 else { return }
 
-        // Clamp to valid global ranges so extreme zoom-out cannot produce an
-        // out-of-range (or NaN) coordinate in the query.
-        let lats = coords.map { String(max(-90, min(90, $0.latitude))) }
+        let center = coords[4]
+        let now = Date()
+        
+        // Skip network fetch if user is in roughly the same area (< 15 km) and updated < 15 mins ago
+        if let last = lastGridCenter, !windGrid.isEmpty {
+            let loc1 = CLLocation(latitude: last.latitude, longitude: last.longitude)
+            let loc2 = CLLocation(latitude: center.latitude, longitude: center.longitude)
+            if loc1.distance(from: loc2) < 15000 && now.timeIntervalSince(lastGridTime) < 900 {
+                return
+            }
+        }
+
+        let lats = coords.map { String(format: "%.3f", max(-90, min(90, $0.latitude))) }
             .joined(separator: ",")
-        let lons = coords.map { String(max(-180, min(180, $0.longitude))) }
+        let lons = coords.map { String(format: "%.3f", max(-180, min(180, $0.longitude))) }
             .joined(separator: ",")
         guard let url = URL(string: "https://api.open-meteo.com/v1/forecast?"
                             + "latitude=\(lats)&longitude=\(lons)"
@@ -492,19 +871,45 @@ final class WeatherManager: ObservableObject {
             try? await Task.sleep(for: debounce)
             guard !Task.isCancelled else { return }
             do {
-                // Open-Meteo returns an array when several locations are queried.
-                let decoded: [WeatherData] = try await Self.load(url)
+                let decoded: [WeatherData] = try await Self.loadRetrying(url)
                 guard let self, !Task.isCancelled, decoded.count == 9 else { return }
                 self.windGrid = decoded
+                self.lastGridCenter = center
+                self.lastGridTime = Date()
             } catch {
-                // The wind layer is ambient; a failed refresh just keeps the
-                // previous field rather than interrupting the user.
+                // Keep ambient layer without interrupting user
+            }
+        }
+    }
+
+    /// `load`, retried after 2 s and then 6 s on network failures.
+    ///
+    /// At launch this request competes with map, terrain and speed-bump
+    /// downloads, and on a weak signal the first TLS handshake alone takes
+    /// seconds; a single short attempt regularly failed. Cancellation (a newer
+    /// request superseded this one) and bad data are not retried.
+    private static func loadRetrying<T: Decodable>(_ url: URL, attempts: Int = 3) async throws -> T {
+        var delay = Duration.seconds(2)
+        var attempt = 1
+        while true {
+            do {
+                return try await load(url)
+            } catch {
+                guard attempt < attempts, !error.isCancellation, !(error is DecodingError) else { throw error }
+                try await Task.sleep(for: delay)   // throws if the task is cancelled meanwhile
+                delay *= 3
+                attempt += 1
             }
         }
     }
 
     private static func load<T: Decodable>(_ url: URL) async throws -> T {
-        let (data, response) = try await URLSession.shared.data(from: url)
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20.0
+        request.cachePolicy = .useProtocolCachePolicy
+        request.setValue("Klevmapp/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+        let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
@@ -526,6 +931,7 @@ struct FavoritePlace: Codable, Identifiable {
     }
 }
 
+@MainActor
 final class FavoritesManager: ObservableObject {
     @Published var favorites: [FavoritePlace] = []
     
@@ -560,8 +966,69 @@ final class FavoritesManager: ObservableObject {
     }
 }
 
+// MARK: - Location History Models & Manager
+
+struct HistoryItem: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var latitude: Double
+    var longitude: Double
+    var date: Date
+    
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+}
+
+@MainActor
+final class LocationHistoryManager: ObservableObject {
+    @Published var history: [HistoryItem] = []
+    
+    init() {
+        load()
+    }
+    
+    func addEntry(name: String, coordinate: CLLocationCoordinate2D) {
+        // Avoid adding duplicate entries for the same location within 50 meters
+        if let first = history.first,
+           abs(first.latitude - coordinate.latitude) < 0.0005 && abs(first.longitude - coordinate.longitude) < 0.0005 {
+            return
+        }
+        let item = HistoryItem(name: name, latitude: coordinate.latitude, longitude: coordinate.longitude, date: Date())
+        history.insert(item, at: 0)
+        if history.count > 50 {
+            history = Array(history.prefix(50))
+        }
+        persist()
+    }
+    
+    func deleteEntry(at offsets: IndexSet) {
+        history.remove(atOffsets: offsets)
+        persist()
+    }
+    
+    func clearAll() {
+        history.removeAll()
+        persist()
+    }
+    
+    private func load() {
+        if let data = UserDefaults.standard.data(forKey: "LocationHistoryItems"),
+           let decoded = try? JSONDecoder().decode([HistoryItem].self, from: data) {
+            history = decoded
+        }
+    }
+    
+    private func persist() {
+        if let encoded = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(encoded, forKey: "LocationHistoryItems")
+        }
+    }
+}
+
 // MARK: - Search Manager
 
+@MainActor
 final class LocationSearchManager: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
     @Published var searchQuery = "" {
         didSet {
@@ -671,14 +1138,24 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
     override init() {
         super.init()
         manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBest
-        // Was 1000 m, which let the routing origin drift up to a kilometre from
-        // where the user actually is.
-        manager.distanceFilter = 25
+        manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        manager.distanceFilter = 5.0
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = true
+        manager.activityType = .automotiveNavigation
         authorizationStatus = manager.authorizationStatus
         manager.requestWhenInUseAuthorization()
+    }
+
+    /// While navigating, iOS must not pause updates when the car stops (a
+    /// checkpoint, a queue): once paused in the background they only resume
+    /// when the app is brought to the foreground. Outside navigation, letting
+    /// iOS pause saves battery.
+    func setNavigating(_ navigating: Bool) {
+        manager.pausesLocationUpdatesAutomatically = !navigating
+        if navigating {
+            manager.startUpdatingLocation()
+        }
     }
 
     var isAuthorized: Bool {
@@ -688,7 +1165,16 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         authorizationStatus = manager.authorizationStatus
         switch authorizationStatus {
-        case .authorizedWhenInUse, .authorizedAlways:
+        case .authorizedWhenInUse:
+            errorMessage = nil
+            manager.startUpdatingLocation()
+            // Escalate to Always so background updates (allowsBackgroundLocationUpdates,
+            // declared here and in Info.plist) can actually take effect. Apple's
+            // recommended pattern is to request When-In-Use first, then ask for
+            // Always once it's granted; the system silently ignores this call if
+            // the user has already made a permanent choice.
+            manager.requestAlwaysAuthorization()
+        case .authorizedAlways:
             errorMessage = nil
             manager.startUpdatingLocation()
         case .denied, .restricted:
@@ -714,15 +1200,206 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
     }
 }
 
+// MARK: - Speed Bump Hazard Pin Factory
+
+struct SpeedBumpIconFactory {
+    /// High-visibility teardrop hazard pin for speed bumps directly along the active route
+    static let routePinImage: UIImage = {
+        let size = CGSize(width: 32, height: 42)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let cgCtx = ctx.cgContext
+            
+            // Drop shadow for crisp contrast against any map surface or route polyline
+            cgCtx.saveGState()
+            cgCtx.setShadow(
+                offset: CGSize(width: 0, height: 2.5),
+                blur: 3.5,
+                color: UIColor.black.withAlphaComponent(0.45).cgColor
+            )
+            
+            // Teardrop map pin path
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: 16, y: 39)) // bottom needle tip
+            path.addCurve(to: CGPoint(x: 3, y: 16), controlPoint1: CGPoint(x: 10, y: 30), controlPoint2: CGPoint(x: 3, y: 22))
+            path.addArc(withCenter: CGPoint(x: 16, y: 16), radius: 13, startAngle: .pi, endAngle: 0, clockwise: true)
+            path.addCurve(to: CGPoint(x: 16, y: 39), controlPoint1: CGPoint(x: 29, y: 22), controlPoint2: CGPoint(x: 22, y: 30))
+            path.close()
+            
+            // Fill with high-contrast safety amber-orange
+            UIColor(red: 1.0, green: 0.52, blue: 0.0, alpha: 1.0).setFill()
+            path.fill()
+            cgCtx.restoreGState()
+            
+            // Thick white border
+            UIColor.white.setStroke()
+            path.lineWidth = 2.2
+            path.stroke()
+            
+            // Inner speed bump road sign symbol
+            let bumpPath = UIBezierPath()
+            bumpPath.move(to: CGPoint(x: 9, y: 18))
+            bumpPath.addQuadCurve(to: CGPoint(x: 23, y: 18), controlPoint: CGPoint(x: 16, y: 9))
+            bumpPath.move(to: CGPoint(x: 7, y: 21))
+            bumpPath.addLine(to: CGPoint(x: 25, y: 21))
+            
+            UIColor.white.setStroke()
+            bumpPath.lineWidth = 2.4
+            bumpPath.lineCapStyle = .round
+            bumpPath.stroke()
+        }
+    }()
+    
+    /// Standard hazard pin for general speed bumps around the area
+    static let standardPinImage: UIImage = {
+        let size = CGSize(width: 26, height: 34)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let cgCtx = ctx.cgContext
+            
+            cgCtx.saveGState()
+            cgCtx.setShadow(
+                offset: CGSize(width: 0, height: 2),
+                blur: 3,
+                color: UIColor.black.withAlphaComponent(0.35).cgColor
+            )
+            
+            let path = UIBezierPath()
+            path.move(to: CGPoint(x: 13, y: 32))
+            path.addCurve(to: CGPoint(x: 2, y: 13), controlPoint1: CGPoint(x: 8, y: 24), controlPoint2: CGPoint(x: 2, y: 18))
+            path.addArc(withCenter: CGPoint(x: 13, y: 13), radius: 11, startAngle: .pi, endAngle: 0, clockwise: true)
+            path.addCurve(to: CGPoint(x: 13, y: 32), controlPoint1: CGPoint(x: 24, y: 18), controlPoint2: CGPoint(x: 18, y: 24))
+            path.close()
+            
+            UIColor(red: 0.95, green: 0.60, blue: 0.05, alpha: 0.95).setFill()
+            path.fill()
+            cgCtx.restoreGState()
+            
+            UIColor.white.setStroke()
+            path.lineWidth = 1.8
+            path.stroke()
+            
+            let bumpPath = UIBezierPath()
+            bumpPath.move(to: CGPoint(x: 7, y: 15))
+            bumpPath.addQuadCurve(to: CGPoint(x: 19, y: 15), controlPoint: CGPoint(x: 13, y: 7))
+            bumpPath.move(to: CGPoint(x: 6, y: 17))
+            bumpPath.addLine(to: CGPoint(x: 20, y: 17))
+            
+            UIColor.white.setStroke()
+            bumpPath.lineWidth = 2.0
+            bumpPath.lineCapStyle = .round
+            bumpPath.stroke()
+        }
+    }()
+    
+    static var sharedImage: UIImage {
+        routePinImage
+    }
+}
+
+// MARK: - Spatial Route Proximity Utilities
+
+fileprivate func distanceToSegmentMeters(
+    p: CLLocationCoordinate2D,
+    a: CLLocationCoordinate2D,
+    b: CLLocationCoordinate2D
+) -> Double {
+    let latRad = a.latitude * .pi / 180.0
+    let metersPerDegLat = 110540.0
+    let metersPerDegLon = 111320.0 * cos(latRad)
+    
+    let dx = (b.longitude - a.longitude) * metersPerDegLon
+    let dy = (b.latitude - a.latitude) * metersPerDegLat
+    let px = (p.longitude - a.longitude) * metersPerDegLon
+    let py = (p.latitude - a.latitude) * metersPerDegLat
+    
+    let l2 = dx * dx + dy * dy
+    if l2 < 0.001 {
+        return sqrt(px * px + py * py)
+    }
+    
+    let t = max(0.0, min(1.0, (px * dx + py * dy) / l2))
+    let projX = t * dx
+    let projY = t * dy
+    let rx = px - projX
+    let ry = py - projY
+    return sqrt(rx * rx + ry * ry)
+}
+
+/// Flat-earth distance; accurate to well under 1% over a single route segment.
+fileprivate func approximateDistanceMeters(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
+    let metersPerDegLon = 111320.0 * cos(a.latitude * .pi / 180.0)
+    let dx = (b.longitude - a.longitude) * metersPerDegLon
+    let dy = (b.latitude - a.latitude) * 110540.0
+    return sqrt(dx * dx + dy * dy)
+}
+
+/// Finds the route segment closest to `coord`, searching forward from
+/// `fromSegment` for at most `windowMeters` of route. Returns the segment index
+/// (segment `i` runs from `route[i]` to `route[i + 1]`) and the distance to it.
+fileprivate func matchToRoute(
+    _ coord: CLLocationCoordinate2D,
+    route: [CLLocationCoordinate2D],
+    fromSegment: Int,
+    windowMeters: Double
+) -> (segmentIndex: Int, distance: Double)? {
+    guard route.count >= 2 else { return nil }
+    var best: (segmentIndex: Int, distance: Double)?
+    var searched = 0.0
+    var i = min(max(0, fromSegment), route.count - 2)
+    while i < route.count - 1 {
+        let d = distanceToSegmentMeters(p: coord, a: route[i], b: route[i + 1])
+        if d < (best?.distance ?? .infinity) {
+            best = (i, d)
+        }
+        searched += approximateDistanceMeters(route[i], route[i + 1])
+        if searched > windowMeters { break }
+        i += 1
+    }
+    return best
+}
+
+fileprivate func isCoordinateNearRoute(
+    _ coord: CLLocationCoordinate2D,
+    route: [CLLocationCoordinate2D],
+    thresholdMeters: Double
+) -> Bool {
+    guard route.count >= 2 else { return false }
+    
+    let latPadding = thresholdMeters / 110540.0
+    let lonPadding = thresholdMeters / (111320.0 * cos(coord.latitude * .pi / 180.0))
+    
+    for i in 0..<(route.count - 1) {
+        let p1 = route[i]
+        let p2 = route[i + 1]
+        
+        let minLat = min(p1.latitude, p2.latitude) - latPadding
+        let maxLat = max(p1.latitude, p2.latitude) + latPadding
+        let minLon = min(p1.longitude, p2.longitude) - lonPadding
+        let maxLon = max(p1.longitude, p2.longitude) + lonPadding
+        
+        if coord.latitude >= minLat && coord.latitude <= maxLat &&
+           coord.longitude >= minLon && coord.longitude <= maxLon {
+            let dist = distanceToSegmentMeters(p: coord, a: p1, b: p2)
+            if dist <= thresholdMeters {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 // MARK: - Google Map wrapper
 
 struct GoogleMapView: UIViewRepresentable {
     @Binding var showElevation: Bool
     @Binding var showTemperature: Bool
     @Binding var showWind: Bool
-    @Binding var isNavigating: Bool
+    @Binding var isTrackingUser: Bool
+    @Binding var mapBearing: Double
     var userLocation: CLLocation?
     var onGridUpdate: ([CLLocationCoordinate2D]) -> Void
+    var onWaypointAdd: (MapPin) -> Void
     @Binding var waypoints: [MapPin]
     @Binding var isAddingWaypoint: Bool
     var alternateRoutes: [RouteOption]
@@ -754,22 +1431,19 @@ struct GoogleMapView: UIViewRepresentable {
             }
         }
 
-        // OpenTopoMap elevation layer. Their tiles stop at z17; asking for more
-        // just returns 404s, so don't.
-        let topoLayer = GMSURLTileLayer { x, y, zoom in
-            guard zoom <= 17 else { return nil }
-            return URL(string: "https://a.tile.opentopomap.org/\(zoom)/\(x)/\(y).png")
-        }
-        topoLayer.zIndex = 100
-        topoLayer.opacity = 0.65
-        context.coordinator.topoLayer = topoLayer
+        // Elevation layer, rendered on device from raw height data. Tile layers
+        // share z-order with polylines, so both overlays sit below the routes
+        // (alternates 90, main route 100) instead of painting over them.
+        let terrainLayer = TerrainTileLayer()
+        terrainLayer.zIndex = 10
+        context.coordinator.terrainLayer = terrainLayer
 
         // OpenWeatherMap temperature layer.
         let tempLayer = GMSURLTileLayer { x, y, zoom in
             URL(string: "https://tile.openweathermap.org/map/temp_new/\(zoom)/\(x)/\(y).png"
                 + "?appid=\(APIKeys.openWeatherMap)")
         }
-        tempLayer.zIndex = 101
+        tempLayer.zIndex = 11
         tempLayer.opacity = 0.95
         context.coordinator.tempLayer = tempLayer
 
@@ -779,7 +1453,7 @@ struct GoogleMapView: UIViewRepresentable {
 
     func updateUIView(_ uiView: GMSMapView, context: Context) {
         context.coordinator.parent = self
-        context.coordinator.topoLayer?.map = showElevation ? uiView : nil
+        context.coordinator.terrainLayer?.map = showElevation ? uiView : nil
         context.coordinator.tempLayer?.map = showTemperature ? uiView : nil
 
         // Update markers
@@ -801,25 +1475,73 @@ struct GoogleMapView: UIViewRepresentable {
             }
         }
         
-        // Update speed bumps
-        if context.coordinator.speedBumpMarkers.count != speedBumps.count {
-            context.coordinator.speedBumpMarkers.forEach { $0.map = nil }
-            context.coordinator.speedBumpMarkers = speedBumps.map { coord in
-                let marker = GMSMarker(position: coord)
-                // Use a yellow triangle for bumps, or a small yellow circle
-                marker.icon = GMSMarker.markerImage(with: .yellow)
-                marker.title = "Speed Bump"
-                marker.map = uiView
-                return marker
-            }
-        } else {
-            for (i, coord) in speedBumps.enumerated() {
-                context.coordinator.speedBumpMarkers[i].position = coord
-            }
-        }
-
         // Routes
         let mainRoute = (activeRouteIndex >= 0 && activeRouteIndex < alternateRoutes.count) ? alternateRoutes[activeRouteIndex].coordinates : []
+
+        // Update speed bumps with smooth incremental marker caching & high-visibility hazard pins
+        if !speedBumps.isEmpty {
+            let currentCoordsSet = Set(speedBumps.map { String(format: "%.5f,%.5f", locale: Locale(identifier: "en_US_POSIX"), $0.latitude, $0.longitude) })
+            
+            // Remove markers no longer in list
+            context.coordinator.speedBumpMarkersByCoord = context.coordinator.speedBumpMarkersByCoord.filter { key, marker in
+                if currentCoordsSet.contains(key) {
+                    return true
+                } else {
+                    marker.map = nil
+                    return false
+                }
+            }
+            
+            // Bounding box pre-filter for active route
+            let mainRouteBBox: (minLat: Double, maxLat: Double, minLon: Double, maxLon: Double)? = {
+                guard mainRoute.count >= 2 else { return nil }
+                var minLat = Double.infinity, maxLat = -Double.infinity
+                var minLon = Double.infinity, maxLon = -Double.infinity
+                for pt in mainRoute {
+                    minLat = min(minLat, pt.latitude)
+                    maxLat = max(maxLat, pt.latitude)
+                    minLon = min(minLon, pt.longitude)
+                    maxLon = max(maxLon, pt.longitude)
+                }
+                let pad = 0.001 // ~110m margin
+                return (minLat - pad, maxLat + pad, minLon - pad, maxLon + pad)
+            }()
+            
+            // Add or update markers for bump coordinates
+            for coord in speedBumps {
+                let key = String(format: "%.5f,%.5f", locale: Locale(identifier: "en_US_POSIX"), coord.latitude, coord.longitude)
+                let isInRouteBBox = mainRouteBBox.map { coord.latitude >= $0.minLat && coord.latitude <= $0.maxLat && coord.longitude >= $0.minLon && coord.longitude <= $0.maxLon } ?? false
+                let isOnRoute = isInRouteBBox && isCoordinateNearRoute(coord, route: mainRoute, thresholdMeters: 35.0)
+                let pinImage = isOnRoute ? SpeedBumpIconFactory.routePinImage : SpeedBumpIconFactory.standardPinImage
+                let zIndex: Int32 = isOnRoute ? 250 : 150
+                let title = isOnRoute ? "Speed Bump on Route" : "Speed Bump"
+                
+                if let existingMarker = context.coordinator.speedBumpMarkersByCoord[key] {
+                    existingMarker.icon = pinImage
+                    existingMarker.groundAnchor = CGPoint(x: 0.5, y: 1.0)
+                    existingMarker.zIndex = zIndex
+                    existingMarker.title = title
+                    existingMarker.snippet = "Caution · Slow down"
+                    if existingMarker.map != uiView {
+                        existingMarker.map = uiView
+                    }
+                } else {
+                    let marker = GMSMarker(position: coord)
+                    marker.icon = pinImage
+                    marker.groundAnchor = CGPoint(x: 0.5, y: 1.0)
+                    marker.zIndex = zIndex
+                    marker.title = title
+                    marker.snippet = "Caution · Slow down"
+                    marker.map = uiView
+                    context.coordinator.speedBumpMarkersByCoord[key] = marker
+                }
+            }
+        } else {
+            if !context.coordinator.speedBumpMarkersByCoord.isEmpty {
+                context.coordinator.speedBumpMarkersByCoord.values.forEach { $0.map = nil }
+                context.coordinator.speedBumpMarkersByCoord.removeAll()
+            }
+        }
         
         // Remove old alternate lines if count changed
         if context.coordinator.alternateLines.count != alternateRoutes.count {
@@ -832,11 +1554,18 @@ struct GoogleMapView: UIViewRepresentable {
             }
         }
         
+        // Paths are rebuilt only when the routes change, not on every location fix.
+        let alternateIDs = alternateRoutes.map { $0.id }
+        let alternatesChanged = context.coordinator.lastAlternateIDs != alternateIDs
+        context.coordinator.lastAlternateIDs = alternateIDs
+
         for (i, option) in alternateRoutes.enumerated() {
             let line = context.coordinator.alternateLines[i]
-            let path = GMSMutablePath()
-            for coord in option.coordinates { path.add(coord) }
-            line.path = path
+            if alternatesChanged {
+                let path = GMSMutablePath()
+                for coord in option.coordinates { path.add(coord) }
+                line.path = path
+            }
             line.userData = i // store index for tap handling
             
             if i == activeRouteIndex {
@@ -850,73 +1579,44 @@ struct GoogleMapView: UIViewRepresentable {
         }
         
         if mainRoute.count >= 2 {
-            if context.coordinator.routeLine == nil {
-                let line = GMSPolyline()
-                line.strokeWidth = 6
-                line.zIndex = 100 // above alternates
-                context.coordinator.routeLine = line
-            }
-            guard let line = context.coordinator.routeLine else { return }
-
             let routeChanged = !(context.coordinator.lastRoute?.elementsEqual(mainRoute, by: { $0.latitude == $1.latitude && $0.longitude == $1.longitude }) ?? false)
             let elevationChanged = context.coordinator.lastElevationProfile?.count != elevationProfile.count
+            let polylineNeedsSetup = context.coordinator.mainPolyline == nil || context.coordinator.mainPolyline?.map != uiView
             
-            if routeChanged || elevationChanged {
+            if routeChanged || elevationChanged || polylineNeedsSetup {
                 context.coordinator.lastRoute = mainRoute
                 context.coordinator.lastElevationProfile = elevationProfile
                 
-                let path = GMSMutablePath()
-                for coordinate in mainRoute { path.add(coordinate) }
-                line.path = path
+                let line = context.coordinator.mainPolyline ?? GMSPolyline()
+                context.coordinator.mainPolyline = line
                 
-                // Apply elevation color gradient if available
+                let path = GMSMutablePath()
+                for coord in mainRoute { path.add(coord) }
+                line.path = path
+                line.strokeWidth = 7.0
+                line.zIndex = 100 // above alternates
+                
                 if !elevationProfile.isEmpty {
-                    let minElev = elevationProfile.map { $0.elevation }.min() ?? 0
-                    let maxElev = elevationProfile.map { $0.elevation }.max() ?? 100
-                    let range = max(maxElev - minElev, 1.0)
-                    
-                    var spans: [GMSStyleSpan] = []
-                    for i in 0..<(mainRoute.count - 1) {
-                        let fraction = Double(i) / Double(mainRoute.count - 1)
-                        let floatIndex = fraction * Double(elevationProfile.count - 1)
-                        let index1 = Int(floor(floatIndex))
-                        let index2 = min(Int(ceil(floatIndex)), elevationProfile.count - 1)
-                        
-                        let e1 = elevationProfile[index1].elevation
-                        let e2 = elevationProfile[index2].elevation
-                        let weight = floatIndex - Double(index1)
-                        let currentElev = e1 * (1 - weight) + e2 * weight
-                        
-                        // Color mapping: Blue (low) -> Green -> Yellow -> Red (high)
-                        let normalized = (currentElev - minElev) / range
-                        let color: UIColor
-                        if normalized < 0.33 {
-                            let t = CGFloat(normalized / 0.33)
-                            color = UIColor(red: 0, green: t, blue: 1.0 - t, alpha: 1)
-                        } else if normalized < 0.66 {
-                            let t = CGFloat((normalized - 0.33) / 0.33)
-                            color = UIColor(red: t, green: 1.0, blue: 0, alpha: 1)
-                        } else {
-                            let t = CGFloat((normalized - 0.66) / 0.34)
-                            color = UIColor(red: 1.0, green: 1.0 - t, blue: 0, alpha: 1)
-                        }
-                        spans.append(GMSStyleSpan(color: color))
-                    }
-                    line.spans = spans
+                    line.spans = Self.elevationSpans(routePointCount: mainRoute.count, profile: elevationProfile)
                 } else {
                     line.spans = nil
+                    let color: UIColor
                     switch mode {
-                    case .driving: line.strokeColor = .systemBlue
-                    case .walking: line.strokeColor = .systemGreen
-                    case .cycling: line.strokeColor = .systemOrange
-                    case .none: break
+                    case .driving: color = .systemBlue
+                    case .parkAndWalk: color = .systemTeal
+                    case .walking: color = .systemGreen
+                    case .cycling: color = .systemOrange
+                    case .none: color = .systemBlue
                     }
+                    line.strokeColor = color
                 }
+                
+                line.map = uiView
             }
-            
-            line.map = uiView
         } else {
-            context.coordinator.routeLine?.map = nil
+            context.coordinator.mainPolyline?.map = nil
+            context.coordinator.mainPolyline = nil
+            context.coordinator.lastRoute = nil
         }
         
         // Update Map Style
@@ -945,61 +1645,109 @@ struct GoogleMapView: UIViewRepresentable {
             context.coordinator.lastMapStyleJSON = nil
         }
         
-        if isNavigating {
+        if isTrackingUser {
             if let userLoc = userLocation {
                 let camera = GMSCameraPosition.camera(
                     withLatitude: userLoc.coordinate.latitude,
                     longitude: userLoc.coordinate.longitude,
-                    zoom: 18,
-                    bearing: userLoc.course >= 0 ? userLoc.course : uiView.camera.bearing,
-                    viewingAngle: 60
+                    zoom: uiView.camera.zoom,
+                    bearing: uiView.camera.bearing,
+                    viewingAngle: uiView.camera.viewingAngle
                 )
                 uiView.animate(to: camera)
             }
-        } else if context.coordinator.wasNavigating {
-            let camera = GMSCameraPosition.camera(
-                withLatitude: uiView.camera.target.latitude,
-                longitude: uiView.camera.target.longitude,
-                zoom: uiView.camera.zoom,
-                bearing: 0,
-                viewingAngle: 0
-            )
-            uiView.animate(to: camera)
         }
-        context.coordinator.wasNavigating = isNavigating
+        
+        uiView.delegate = context.coordinator
+        
     }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
+    /// Colours the route by height with a few gradient spans instead of one
+    /// span per road segment. A long route has thousands of segments; a span
+    /// each made the line render as hatching when zoomed out and slowed the map.
+    ///
+    /// The profile's samples sit at the same route indices RoutingManager
+    /// sampled them from, so each gap between two samples becomes gradients
+    /// over exactly the segments between them.
+    static func elevationSpans(routePointCount: Int, profile: [ElevationPoint]) -> [GMSStyleSpan] {
+        let segmentCount = routePointCount - 1
+        guard segmentCount > 0, profile.count >= 2 else { return [] }
+
+        let elevations = profile.map { $0.elevation }
+        let minElev = elevations.min() ?? 0
+        let maxElev = elevations.max() ?? 100
+        func color(_ elev: Double) -> UIColor {
+            ElevationColorUtility.color(for: elev, minElev: minElev, maxElev: maxElev)
+        }
+
+        let step = Double(segmentCount) / Double(profile.count - 1)
+        let sampleIndex = (0..<profile.count).map { min(Int((Double($0) * step).rounded()), segmentCount) }
+
+        var spans: [GMSStyleSpan] = []
+        for i in 0..<(profile.count - 1) {
+            let segments = sampleIndex[i + 1] - sampleIndex[i]
+            guard segments > 0 else { continue }
+            let from = elevations[i], to = elevations[i + 1]
+            // The colour ramp bends through green and yellow; a single gradient
+            // would cut straight across it, so split each gap into a few parts.
+            let parts = min(4, segments)
+            var used = 0
+            for part in 0..<parts {
+                let end = segments * (part + 1) / parts
+                let t0 = Double(part) / Double(parts), t1 = Double(part + 1) / Double(parts)
+                let style = GMSStrokeStyle.gradient(from: color(from + (to - from) * t0),
+                                                    to: color(from + (to - from) * t1))
+                spans.append(GMSStyleSpan(style: style, segments: Double(end - used)))
+                used = end
+            }
+        }
+        return spans
+    }
+
     final class Coordinator: NSObject, GMSMapViewDelegate {
         var parent: GoogleMapView
-        var topoLayer: GMSURLTileLayer?
+        var terrainLayer: TerrainTileLayer?
         var tempLayer: GMSURLTileLayer?
         var markers: [GMSMarker] = []
-        var speedBumpMarkers: [GMSMarker] = []
-        var routeLine: GMSPolyline?
+        var speedBumpMarkersByCoord: [String: GMSMarker] = [:]
+        var mainPolyline: GMSPolyline?
         var alternateLines: [GMSPolyline] = []
-        var wasNavigating = false
+        var lastAlternateIDs: [UUID] = []
         var lastRoute: [CLLocationCoordinate2D]?
         var lastElevationProfile: [ElevationPoint]?
         var lastMapStyleJSON: String?
-        var lastMapMode: MapMode?
 
         init(_ parent: GoogleMapView) {
             self.parent = parent
         }
 
+        func mapView(_ mapView: GMSMapView, didChange position: GMSCameraPosition) {
+            if abs(parent.mapBearing - position.bearing) > 1.0 {
+                DispatchQueue.main.async {
+                    self.parent.mapBearing = position.bearing
+                }
+            }
+        }
+        
+        func mapView(_ mapView: GMSMapView, willMove gesture: Bool) {
+            // Do not auto-disable follow mode on gestures (e.g. pinch zoom or pan).
+            // Follow mode stays on until user explicitly taps the follow button.
+        }
+
         func mapView(_ mapView: GMSMapView, didTapAt coordinate: CLLocationCoordinate2D) {
             if parent.isAddingWaypoint {
-                parent.waypoints.append(MapPin(coordinate))
+                parent.onWaypointAdd(MapPin(coordinate))
                 parent.isAddingWaypoint = false
             } else {
                 if parent.waypoints.count <= 1 {
                     parent.waypoints = [MapPin(coordinate)]
                 }
             }
+            // Let the parent handle calculateRoute() after waypoint updates
         }
         
         func mapView(_ mapView: GMSMapView, didEndDragging marker: GMSMarker) {
@@ -1039,8 +1787,8 @@ struct ContentView: View {
     @StateObject private var routingManager = RoutingManager()
     @StateObject private var searchManager = LocationSearchManager()
     @StateObject private var favoritesManager = FavoritesManager()
+    @StateObject private var locationHistoryManager = LocationHistoryManager()
     @StateObject private var mapStyleManager = MapStyleManager()
-    @StateObject private var tourRecorder = TourRecorder()
     @StateObject private var speedBumpManager = SpeedBumpManager()
 
     @State private var showElevation = false
@@ -1054,38 +1802,32 @@ struct ContentView: View {
     @State private var hasDroppedInitialPin = false
 
     @State private var showingFavorites = false
-    @State private var showingDirections = false
+    @State private var selectedSavedTab = 0
     @State private var showingMapSettings = false
     
-    @State private var isNavigating = false
-    @State private var currentManeuverIndex = 0
     @State private var isInfoCardMinimized = false
 
     @State private var showingShareSheet = false
     @State private var sharedFileURL: URL?
+    @State private var isTrackingUser = false
+    @State private var lastAddedWaypointIndex: Int?
+    @State private var mapBearing: Double = 0.0
 
     private var mainZStack: some View {
         ZStack(alignment: .topLeading) {
             mapLayer
 
-            if isNavigating, !routingManager.maneuvers.isEmpty {
-                navigationOverlay
-            }
 
             if showWind, weatherManager.windGrid.count == 9 {
-                WindOverlayView(windGrid: weatherManager.windGrid)
+                WindOverlayView(windGrid: weatherManager.windGrid, mapBearing: mapBearing)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
             
-            if tourRecorder.state != .stopped {
-                tourRecorderOverlay
-            }
+            nonNavigatingOverlay
+            controlsLayer
 
-            if !isNavigating {
-                nonNavigatingOverlay
-                controlsLayer
-            }
+            speedBumpAlertOverlay
         }
     }
 
@@ -1095,12 +1837,17 @@ struct ContentView: View {
             .sheet(isPresented: $showingFavorites) {
                 favoritesSheet
             }
-            .sheet(isPresented: $showingDirections) {
-                directionsSheet
-            }
             .sheet(isPresented: $showingMapSettings) {
                 mapSettingsSheet
             }
+        .onChange(of: isTrackingUser) { _, tracking in
+            // A locked screen while following hides the speed-bump alert card.
+            UIApplication.shared.isIdleTimerDisabled = tracking
+            locationManager.setNavigating(tracking)
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         .onChange(of: locationManager.location) { _, newLocation in
             handleLocationUpdate(newLocation)
         }
@@ -1110,29 +1857,57 @@ struct ContentView: View {
         .onChange(of: transportMode) { _, _ in
             calculateRoute()
         }
+        .onChange(of: routingManager.activeRouteIndex) { _, _ in
+            if speedBumpManager.isEnabled {
+                Task {
+                    await speedBumpManager.fetchBumpsAlongRoute(coordinates: routingManager.routeCoordinates)
+                }
+            }
+        }
+        .onChange(of: routingManager.alternateRoutes.map { $0.id }) { _, _ in
+            if speedBumpManager.isEnabled {
+                Task {
+                    await speedBumpManager.fetchBumpsAlongRoute(coordinates: routingManager.routeCoordinates)
+                }
+            }
+        }
+        .onChange(of: speedBumpManager.isEnabled) { _, enabled in
+            if enabled {
+                let center = locationManager.location?.coordinate ?? CLLocationCoordinate2D(latitude: 29.9792, longitude: 31.1342)
+                speedBumpManager.fetchBumpsAround(coordinate: center)
+                if !routingManager.routeCoordinates.isEmpty {
+                    Task {
+                        await speedBumpManager.fetchBumpsAlongRoute(coordinates: routingManager.routeCoordinates)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if speedBumpManager.isEnabled && speedBumpManager.bumps.isEmpty {
+                let center = locationManager.location?.coordinate ?? CLLocationCoordinate2D(latitude: 29.9792, longitude: 31.1342)
+                speedBumpManager.fetchBumpsAround(coordinate: center)
+            }
+        }
     }
 
     private func handleLocationUpdate(_ newLocation: CLLocation?) {
         guard let location = newLocation else { return }
         
-        tourRecorder.processNewLocation(location)
+        routingManager.updateProgress(userLocation: location)
+        
         searchManager.updateRegion(MKCoordinateRegion(center: location.coordinate, latitudinalMeters: 50000, longitudinalMeters: 50000))
 
-        if isNavigating, currentManeuverIndex < routingManager.maneuvers.count {
-            let maneuver = routingManager.maneuvers[currentManeuverIndex]
-            if maneuver.begin_shape_index < routingManager.routeCoordinates.count {
-                let coord = routingManager.routeCoordinates[maneuver.begin_shape_index]
-                let target = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
-                let distance = location.distance(from: target)
-                if distance < 25 {
-                    if currentManeuverIndex < routingManager.maneuvers.count - 1 {
-                        currentManeuverIndex += 1
-                    } else {
-                        isNavigating = false
-                        currentManeuverIndex = 0
-                    }
-                }
-            }
+        if speedBumpManager.isEnabled && speedBumpManager.bumps.isEmpty {
+            speedBumpManager.fetchBumpsAround(coordinate: location.coordinate)
+        }
+
+        // In-drive speed bump proximity warning
+        if isTrackingUser && speedBumpManager.isEnabled {
+            speedBumpManager.checkProximityAlert(
+                userLocation: location,
+                userHeading: location.course >= 0 ? location.course : nil,
+                activeRouteCoords: routingManager.routeCoordinates
+            )
         }
 
         if !hasDroppedInitialPin, waypoints.isEmpty {
@@ -1146,6 +1921,50 @@ struct ContentView: View {
             calculateRoute()
         }
     }
+    
+    func insertWaypointOptimally(_ newPin: MapPin) {
+        guard let start = locationManager.location?.coordinate else {
+            waypoints.append(newPin)
+            return
+        }
+        
+        if waypoints.isEmpty {
+            waypoints.append(newPin)
+            return
+        }
+        
+        var bestIndex = waypoints.count
+        var minExtraDistance = Double.infinity
+        
+        let allPoints = [start] + waypoints.map { $0.coordinate }
+        
+        for i in 1...allPoints.count {
+            let prev = allPoints[i-1]
+            let next = (i < allPoints.count) ? allPoints[i] : nil
+            
+            let prevLoc = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+            let newLoc = CLLocation(latitude: newPin.coordinate.latitude, longitude: newPin.coordinate.longitude)
+            let distToNew = prevLoc.distance(from: newLoc)
+            
+            var distFromNew: Double = 0
+            var originalDist: Double = 0
+            
+            if let n = next {
+                let nextLoc = CLLocation(latitude: n.latitude, longitude: n.longitude)
+                distFromNew = newLoc.distance(from: nextLoc)
+                originalDist = prevLoc.distance(from: nextLoc)
+            }
+            
+            let extra = distToNew + distFromNew - originalDist
+            if extra < minExtraDistance {
+                minExtraDistance = extra
+                bestIndex = i - 1
+            }
+        }
+        
+        lastAddedWaypointIndex = bestIndex
+        waypoints.insert(newPin, at: bestIndex)
+    }
 
     private func handleWaypointsUpdate(_ newWaypoints: [MapPin]) {
         guard let last = newWaypoints.last else {
@@ -1154,6 +1973,7 @@ struct ContentView: View {
             return
         }
         weatherManager.fetchPinWeather(coordinate: last.coordinate)
+        locationHistoryManager.addEntry(name: "Destination Pin", coordinate: last.coordinate)
         
         if transportMode != .none {
             calculateRoute()
@@ -1232,11 +2052,15 @@ struct ContentView: View {
             showElevation: $showElevation,
             showTemperature: $showTemperature,
             showWind: $showWind,
-            isNavigating: $isNavigating,
+            isTrackingUser: $isTrackingUser,
+            mapBearing: $mapBearing,
             userLocation: locationManager.location,
             onGridUpdate: { coords in 
                 weatherManager.fetchWindGrid(coords: coords)
                 speedBumpManager.fetchBumps(in: coords)
+            },
+            onWaypointAdd: { pin in
+                insertWaypointOptimally(pin)
             },
             waypoints: $waypoints,
             isAddingWaypoint: $isAddingWaypoint,
@@ -1251,72 +2075,24 @@ struct ContentView: View {
         .edgesIgnoringSafeArea(.all)
     }
     
-    private var tourRecorderOverlay: some View {
-        VStack {
-            HStack {
-                Spacer()
-                VStack(spacing: 4) {
-                    Text(formatDuration(tourRecorder.liveDuration))
-                        .font(.title2.bold().monospacedDigit())
-                    Text(formatDistance(tourRecorder.liveDistance))
-                        .font(.headline)
-                }
-                .padding()
-                .background(Color.black.opacity(0.75))
-                .foregroundColor(.white)
-                .cornerRadius(12)
-                .padding(.top, 50)
-                Spacer()
-            }
-            Spacer()
-        }
-        .zIndex(2)
-    }
-    
     private var controlsLayer: some View {
         VStack {
             Spacer()
             HStack(alignment: .bottom) {
                 Spacer()
-                if showTemperature {
-                    temperatureLegend
-                        .padding(.trailing, 8)
-                }
-                
                 VStack(spacing: 16) {
                     Button {
-                        if let loc = locationManager.location {
-                            if tourRecorder.state == .stopped {
-                                tourRecorder.startRecording(at: loc)
-                            } else if tourRecorder.state == .recording {
-                                tourRecorder.pauseRecording()
-                            } else {
-                                tourRecorder.resumeRecording()
-                            }
-                        }
+                        isTrackingUser.toggle()
                     } label: {
-                        Image(systemName: tourRecorder.state == .stopped ? "record.circle" : (tourRecorder.state == .recording ? "pause.circle.fill" : "play.circle.fill"))
-                            .font(.title)
+                        Image(systemName: isTrackingUser ? "location.fill" : "location")
+                            .font(.title2)
                             .frame(width: 50, height: 50)
                             .background(Color.white)
-                            .foregroundColor(tourRecorder.state == .recording ? .red : .blue)
+                            .foregroundColor(isTrackingUser ? .blue : .gray)
                             .clipShape(Circle())
                             .shadow(radius: 4)
                     }
-                    
-                    if tourRecorder.state != .stopped {
-                        Button {
-                            tourRecorder.stopRecording()
-                        } label: {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.title)
-                                .frame(width: 50, height: 50)
-                                .background(Color.white)
-                                .foregroundColor(.black)
-                                .clipShape(Circle())
-                                .shadow(radius: 4)
-                        }
-                    }
+                    .accessibilityLabel("Follow Me")
                     
                     Button {
                         showingMapSettings = true
@@ -1343,12 +2119,51 @@ struct ContentView: View {
                             .shadow(radius: 4)
                     }
                     .accessibilityLabel("Favorites")
+                    
+                    if speedBumpManager.isEnabled {
+                        Button {
+                            let loc = locationManager.location?.coordinate ?? CLLocationCoordinate2D(latitude: 29.9792, longitude: 31.1342)
+                            speedBumpManager.rescan(around: loc)
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 50, height: 50)
+                                    .shadow(radius: 4)
+                                
+                                if speedBumpManager.isLoading {
+                                    ProgressView()
+                                        .scaleEffect(0.9)
+                                } else {
+                                    VStack(spacing: 1) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundColor(.orange)
+                                        Text("\(speedBumpManager.bumps.count)")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundColor(.black)
+                                    }
+                                }
+                            }
+                        }
+                        .accessibilityLabel("Speed Bumps Status - Tap to refresh")
+                    }
                 }
             }
             .padding(.leading, 16)
             .padding(.trailing, 16)
-            .padding(.bottom, 120)
-            
+            .padding(.bottom, 100)
+
+            VStack(spacing: 4) {
+                if showElevation {
+                    terrainStrip
+                }
+                if showTemperature {
+                    temperatureStrip
+                }
+            }
+            .padding(.horizontal, 8)
+
             HStack {
                 attribution
                 Spacer()
@@ -1423,6 +2238,18 @@ struct ContentView: View {
                         }
                     }
                 }
+            } else if weatherManager.pinWeatherFailed {
+                Button {
+                    weatherManager.retryPinWeather()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "cloud.slash")
+                        Text("Weather unavailable · Tap to retry")
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.orange)
+                }
+                .padding(.trailing, 60)   // clear of the minimise / close buttons
             } else {
                 Text("Loading weather…")
                     .font(.system(size: 13))
@@ -1439,14 +2266,31 @@ struct ContentView: View {
                             .font(.system(size: 13))
                             .foregroundColor(.white.opacity(0.8))
                     }
-                } else if let distance = routingManager.distanceMeters,
-                          let _ = routingManager.durationSeconds {
-                    HStack {
+                } else if let origDistance = routingManager.distanceMeters,
+                          let origDuration = routingManager.durationSeconds {
+                    let distance = routingManager.remainingDistanceMeters ?? origDistance
+                    let duration = routingManager.remainingDurationSeconds ?? origDuration
+                    
+                    HStack(spacing: 8) {
                         Image(systemName: transportMode.icon)
                             .foregroundColor(.blue)
                         Text(formatDistance(distance))
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(.white)
+                        
+                        Text("·")
+                            .foregroundColor(.white.opacity(0.6))
+                        
+                        Text(formatDuration(duration))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.9))
+                        
+                        Text("·")
+                            .foregroundColor(.white.opacity(0.6))
+                        
+                        Text("ETA \(formatETA(duration))")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.cyan)
                         
                         if let ascent = routingManager.totalAscentMeters {
                             Spacer()
@@ -1454,23 +2298,8 @@ struct ContentView: View {
                                 Image(systemName: "arrow.up.right")
                                 Text("\(Int(ascent)) m")
                             }
-                            .font(.system(size: 14, weight: .bold))
+                            .font(.system(size: 13, weight: .bold))
                             .foregroundColor(.orange)
-                        }
-                        
-                        
-                        Button {
-                            isNavigating = true
-                            currentManeuverIndex = 0
-                            searchManager.searchQuery = ""
-                        } label: {
-                            Text("Start")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color.blue)
-                                .cornerRadius(12)
                         }
                     }
                 } else if !locationManager.isAuthorized {
@@ -1487,65 +2316,57 @@ struct ContentView: View {
                         .frame(height: 100)
                         .padding(.top, 4)
                 }
-            
-            Divider().background(Color.white.opacity(0.3))
-            HStack {
-                Button {
-                    if let last = waypoints.last {
-                        favoritesManager.savePlace(name: "Saved Location", coordinate: last.coordinate)
-                    }
-                } label: {
-                    HStack {
-                        Image(systemName: "star.fill")
-                        Text("Save")
-                    }
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.yellow)
-                }
-                
-                Spacer()
-                
-                Button {
-                    isAddingWaypoint = true
-                } label: {
-                    HStack {
-                        Image(systemName: "plus.circle.fill")
-                        Text(isAddingWaypoint ? "Tap map..." : "Add Stop")
-                    }
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(isAddingWaypoint ? .orange : .white)
-                }
-                
-                Spacer()
                 
                 if !waypoints.isEmpty {
-                    Button {
-                        waypoints.removeLast()
-                    } label: {
-                        HStack {
-                            Image(systemName: "arrow.uturn.backward.circle.fill")
-                            Text("Undo Stop")
+                    Divider().background(Color.white.opacity(0.3))
+                    HStack {
+                        Button {
+                            if let last = waypoints.last {
+                                favoritesManager.savePlace(name: "Saved Location", coordinate: last.coordinate)
+                            }
+                        } label: {
+                            HStack {
+                                Image(systemName: "star.fill")
+                                Text("Save")
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.yellow)
                         }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.red)
+
+                        Spacer()
+
+                        Button {
+                            isAddingWaypoint = true
+                        } label: {
+                            HStack {
+                                Image(systemName: "plus.circle.fill")
+                                Text(isAddingWaypoint ? "Tap map..." : "Add Stop")
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(isAddingWaypoint ? .orange : .white)
+                        }
+
+                        Spacer()
+
+                        if waypoints.count > 1 {
+                            Button {
+                                if let idx = lastAddedWaypointIndex, idx < waypoints.count {
+                                    waypoints.remove(at: idx)
+                                    lastAddedWaypointIndex = nil
+                                } else {
+                                    waypoints.removeLast()
+                                }
+                            } label: {
+                                HStack {
+                                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                                    Text("Undo Stop")
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.red)
+                            }
+                        }
                     }
                 }
-                
-                Spacer()
-                
-                if !routingManager.maneuvers.isEmpty {
-                    Button {
-                        showingDirections = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "list.bullet")
-                            Text("Directions")
-                        }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.blue)
-                    }
-                }
-            }
             }
         }
         .padding(12)
@@ -1582,50 +2403,79 @@ struct ContentView: View {
         }
     }
 
-    private var temperatureLegend: some View {
-        VStack(spacing: 2) {
-            Text("Temp")
+    /// Windfinder-style key: a thin horizontal colour bar with the values
+    /// printed on it, so a layer's legend costs one line of screen.
+    private func legendStrip(icon: String,
+                             stops: [Gradient.Stop],
+                             labels: [(text: String, location: CGFloat)]) -> some View {
+        HStack(spacing: 0) {
+            Image(systemName: icon)
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(.white)
-            
-            HStack(spacing: 4) {
-                LinearGradient(
-                    gradient: Gradient(colors: [
-                        Color(red: 160/255, green: 0/255, blue: 0/255),    // 50 C
-                        Color(red: 220/255, green: 20/255, blue: 20/255),  // 40 C
-                        Color(red: 252/255, green: 128/255, blue: 20/255), // 30 C
-                        Color(red: 255/255, green: 194/255, blue: 40/255), // 25 C
-                        Color(red: 255/255, green: 240/255, blue: 40/255), // 20 C
-                        Color(red: 194/255, green: 255/255, blue: 40/255), // 10 C
-                        Color(red: 35/255, green: 221/255, blue: 221/255), // 0 C
-                        Color(red: 32/255, green: 196/255, blue: 232/255), // -10 C
-                        Color(red: 32/255, green: 140/255, blue: 236/255), // -20 C
-                        Color(red: 130/255, green: 22/255, blue: 146/255)  // -40 C
-                    ]),
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(width: 12, height: 120)
-                .cornerRadius(6)
-                .overlay(alignment: .topLeading) {
-                    Text("50°").offset(x: 16, y: -4)
-                    Text("30°").offset(x: 16, y: 120 * (2.0/9.0) - 4)
-                    Text("10°").offset(x: 16, y: 120 * (5.0/9.0) - 4)
-                    Text("-10°").offset(x: 16, y: 120 * (7.0/9.0) - 4)
-                    Text("-40°").offset(x: 16, y: 120 - 4)
+                .frame(width: 24, height: 18)
+                .background(Color.black.opacity(0.65))
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    LinearGradient(stops: stops, startPoint: .leading, endPoint: .trailing)
+                    ForEach(labels, id: \.text) { label in
+                        Text(label.text)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.white)
+                            .shadow(color: .black.opacity(0.8), radius: 1)
+                            .fixedSize()
+                            .position(x: geo.size.width * label.location, y: geo.size.height / 2)
+                    }
                 }
             }
-            .font(.system(size: 9, weight: .medium))
-            .foregroundColor(.white)
-            .padding(.trailing, 16)
+            .frame(height: 18)
         }
-        .padding(8)
-        .background(Color.black.opacity(0.65))
-        .cornerRadius(12)
+        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .allowsHitTesting(false)
+    }
+
+    /// Colour key for the terrain layer, built from the renderer's own ramp.
+    private var terrainStrip: some View {
+        let ramp = TerrainRenderer.ramp
+        let top = CGFloat(ramp.last?.meters ?? 1)
+        let stops = ramp.map { stop in
+            Gradient.Stop(color: Color(red: Double(stop.r), green: Double(stop.g), blue: Double(stop.b)),
+                          location: CGFloat(stop.meters) / top)
+        }
+        let labels = [400, 800, 1200, 1600, 2000, 2400].map { meters in
+            (text: "\(meters)m", location: CGFloat(meters) / top)
+        }
+        return legendStrip(icon: "mountain.2.fill", stops: stops, labels: labels)
+    }
+
+    /// Colour key for the temperature tiles. The colours are evenly spaced
+    /// but the degrees between them are not, so each label sits on its colour.
+    private var temperatureStrip: some View {
+        let scale: [(celsius: Int, color: Color)] = [
+            (-40, Color(red: 130/255, green: 22/255, blue: 146/255)),
+            (-20, Color(red: 32/255, green: 140/255, blue: 236/255)),
+            (-10, Color(red: 32/255, green: 196/255, blue: 232/255)),
+            (0, Color(red: 35/255, green: 221/255, blue: 221/255)),
+            (10, Color(red: 194/255, green: 255/255, blue: 40/255)),
+            (20, Color(red: 255/255, green: 240/255, blue: 40/255)),
+            (25, Color(red: 255/255, green: 194/255, blue: 40/255)),
+            (30, Color(red: 252/255, green: 128/255, blue: 20/255)),
+            (40, Color(red: 220/255, green: 20/255, blue: 20/255)),
+            (50, Color(red: 160/255, green: 0/255, blue: 0/255))
+        ]
+        let step = 1 / CGFloat(scale.count - 1)
+        let stops = scale.enumerated().map { i, entry in
+            Gradient.Stop(color: entry.color, location: CGFloat(i) * step)
+        }
+        // The two ends are left unlabelled so no label is clipped by the bar's edge.
+        let labels = scale.enumerated().dropFirst().dropLast().map { i, entry in
+            (text: "\(entry.celsius)°", location: CGFloat(i) * step)
+        }
+        return legendStrip(icon: "thermometer.medium", stops: stops, labels: labels)
     }
 
     private var attribution: some View {
-        Text("© OpenStreetMap · OpenTopoMap · Valhalla · OpenWeather")
+        Text("© OpenStreetMap · Valhalla · OpenWeather · Terrain: Mapzen/AWS, SRTM")
             .font(.system(size: 9))
             .foregroundColor(.white)
             .lineLimit(1)
@@ -1638,60 +2488,46 @@ struct ContentView: View {
             .padding(.leading, 8)
     }
     
-    private var navigationOverlay: some View {
+    private var speedBumpAlertOverlay: some View {
         VStack(spacing: 0) {
-            let maneuver = routingManager.maneuvers[min(currentManeuverIndex, routingManager.maneuvers.count - 1)]
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(formatDistance(maneuver.length * 1000))
-                        Text("•")
-                        Text(formatDuration(maneuver.time))
-                    }
-                    .font(.subheadline)
-                    .foregroundColor(.white.opacity(0.8))
-                }
-                Spacer()
-                VStack(spacing: 12) {
-                    Button {
-                        if currentManeuverIndex < routingManager.maneuvers.count - 1 {
-                            currentManeuverIndex += 1
-                        }
-                    } label: {
-                        Image(systemName: "arrow.right.circle.fill")
-                            .font(.system(size: 32))
+            if let alert = speedBumpManager.activeAlert {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundColor(.white)
+                    
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Speed Bump Ahead")
+                            .font(.system(size: 15, weight: .bold))
                             .foregroundColor(.white)
+                        Text("In \(alert.formattedDistance) · Reduce speed")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.white.opacity(0.95))
                     }
-                    Button {
-                        isNavigating = false
-                    } label: {
-                        Text("Exit")
-                            .font(.caption.bold())
-                            .foregroundColor(.red)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.white)
-                            .cornerRadius(10)
-                    }
+                    Spacer()
                 }
+                .padding(12)
+                .background(Color.orange.opacity(0.95))
+                .cornerRadius(14)
+                .shadow(radius: 8)
+                .frame(maxWidth: 400)
+                .padding(.horizontal, 16)
+                .padding(.top, 50)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .padding()
-            .background(Color.green.opacity(0.95))
-            .cornerRadius(16)
-            .shadow(radius: 10)
-            .padding(.horizontal, 16)
-            .padding(.top, 50)
             
             Spacer()
         }
-        .transition(.move(edge: .top))
+        .frame(maxWidth: .infinity)
+        .animation(.easeInOut(duration: 0.3), value: speedBumpManager.activeAlert)
+        .allowsHitTesting(false)
         .zIndex(2)
     }
 
     // MARK: - Components
 
     private var statusMessage: String? {
-        routingManager.errorMessage ?? locationManager.errorMessage ?? weatherManager.errorMessage
+        routingManager.errorMessage ?? locationManager.errorMessage
     }
 
     private func calculateRoute() {
@@ -1716,9 +2552,18 @@ struct ContentView: View {
     }
 
     private func formatDuration(_ seconds: Double) -> String {
-        let minutes = Int(seconds) / 60
+        let secs = Int(max(0, seconds))
+        let minutes = Int(ceil(Double(secs) / 60.0))
+        if secs < 30 { return "< 1 min" }
         if minutes < 60 { return "\(minutes) min" }
         return "\(minutes / 60)h \(minutes % 60)m"
+    }
+
+    private func formatETA(_ seconds: Double) -> String {
+        let arrival = Date().addingTimeInterval(max(0, seconds))
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        return formatter.string(from: arrival)
     }
     
     // MARK: - Search & Favorites Subviews
@@ -1756,6 +2601,7 @@ struct ContentView: View {
                     .onTapGesture {
                         searchManager.search(for: completion) { coordinate in
                             if let coordinate = coordinate {
+                                locationHistoryManager.addEntry(name: completion.title, coordinate: coordinate)
                                 waypoints = [MapPin(coordinate)]
                             }
                             searchManager.searchQuery = ""
@@ -1776,26 +2622,120 @@ struct ContentView: View {
     
     private var favoritesSheet: some View {
         NavigationView {
-            List {
-                ForEach(favoritesManager.favorites) { place in
-                    VStack(alignment: .leading) {
-                        Text(place.name).font(.headline)
-                        Text("Lat: \(String(format: "%.4f", place.latitude)), Lon: \(String(format: "%.4f", place.longitude))")
-                            .font(.caption)
-                            .foregroundColor(.gray)
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        waypoints = [MapPin(place.coordinate)]
-                        showingFavorites = false
-                    }
+            VStack(spacing: 0) {
+                Picker("Category", selection: $selectedSavedTab) {
+                    Label("Favorites", systemImage: "star.fill").tag(0)
+                    Label("History", systemImage: "clock.fill").tag(1)
                 }
-                .onDelete { offsets in
-                    favoritesManager.deletePlace(at: offsets)
+                .pickerStyle(SegmentedPickerStyle())
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+                
+                if selectedSavedTab == 0 {
+                    List {
+                        if favoritesManager.favorites.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "star.slash")
+                                    .font(.system(size: 36))
+                                    .foregroundColor(.gray)
+                                Text("No saved favorites yet.\nTap 'Save' on any route to bookmark places.")
+                                    .font(.subheadline)
+                                    .foregroundColor(.gray)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 30)
+                        } else {
+                            ForEach(favoritesManager.favorites) { place in
+                                HStack {
+                                    Image(systemName: "star.fill")
+                                        .foregroundColor(.yellow)
+                                        .font(.title3)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(place.name).font(.headline)
+                                        Text("Lat: \(String(format: "%.4f", place.latitude)), Lon: \(String(format: "%.4f", place.longitude))")
+                                            .font(.caption)
+                                            .foregroundColor(.gray)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                                        .foregroundColor(.blue)
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    waypoints = [MapPin(place.coordinate)]
+                                    showingFavorites = false
+                                }
+                            }
+                            .onDelete { offsets in
+                                favoritesManager.deletePlace(at: offsets)
+                            }
+                        }
+                    }
+                } else {
+                    List {
+                        if locationHistoryManager.history.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 36))
+                                    .foregroundColor(.gray)
+                                Text("No location history yet.\nSearched places and destinations will appear here.")
+                                    .font(.subheadline)
+                                    .foregroundColor(.gray)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 30)
+                        } else {
+                            ForEach(locationHistoryManager.history) { item in
+                                HStack {
+                                    Image(systemName: "mappin.circle.fill")
+                                        .foregroundColor(.orange)
+                                        .font(.title3)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.name).font(.headline)
+                                        HStack(spacing: 6) {
+                                            Text(formatHistoryDate(item.date))
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                            Text("•")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                            Text("\(String(format: "%.4f", item.latitude)), \(String(format: "%.4f", item.longitude))")
+                                                .font(.caption2)
+                                                .foregroundColor(.gray)
+                                        }
+                                    }
+                                    Spacer()
+                                    Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                                        .foregroundColor(.blue)
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    waypoints = [MapPin(item.coordinate)]
+                                    showingFavorites = false
+                                }
+                            }
+                            .onDelete { offsets in
+                                locationHistoryManager.deleteEntry(at: offsets)
+                            }
+                        }
+                    }
                 }
             }
-            .navigationTitle("Favorites")
+            .navigationTitle(selectedSavedTab == 0 ? "Favorites" : "Location History")
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if selectedSavedTab == 1 && !locationHistoryManager.history.isEmpty {
+                        Button(role: .destructive) {
+                            locationHistoryManager.clearAll()
+                        } label: {
+                            Text("Clear")
+                                .foregroundColor(.red)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") {
                         showingFavorites = false
@@ -1805,31 +2745,10 @@ struct ContentView: View {
         }
     }
     
-    private var directionsSheet: some View {
-        NavigationView {
-            List(routingManager.maneuvers) { maneuver in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(maneuver.instruction)
-                        .font(.headline)
-                    HStack {
-                        Text("\(String(format: "%.1f", maneuver.length)) km")
-                        Text("•")
-                        Text("\(Int(maneuver.time / 60)) min")
-                    }
-                    .font(.caption)
-                    .foregroundColor(.gray)
-                }
-                .padding(.vertical, 4)
-            }
-            .navigationTitle("Directions")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") {
-                        showingDirections = false
-                    }
-                }
-            }
-        }
+    private func formatHistoryDate(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: date, relativeTo: Date())
     }
     
     private var mapSettingsSheet: some View {
@@ -1842,8 +2761,47 @@ struct ContentView: View {
                     Toggle("Hourly Forecast", isOn: $showForecast)
                 }
                 
-                Section(header: Text("Road Data")) {
+                Section(header: Text("Road Data"), footer: Text(speedBumpManager.isEnabled ? "Scans OpenStreetMap for speed bumps, humps, and tables with offline caching and proximity warnings." : "")) {
                     Toggle("Show Speed Bumps", isOn: $speedBumpManager.isEnabled)
+                    
+                    if speedBumpManager.isEnabled {
+                        Toggle("In-Drive Warnings (Audio/Haptic)", isOn: $speedBumpManager.audioAlertsEnabled)
+                        
+                        HStack(spacing: 10) {
+                            if speedBumpManager.isLoading {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                            } else {
+                                Image(systemName: speedBumpManager.bumps.isEmpty ? "info.circle" : "checkmark.circle.fill")
+                                    .foregroundColor(speedBumpManager.bumps.isEmpty ? .orange : .green)
+                            }
+                            
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(speedBumpManager.statusDescription)
+                                    .font(.subheadline)
+                                    .foregroundColor(.primary)
+                                if let scanTime = speedBumpManager.lastScanTime {
+                                    Text("Last scan: \(scanTime.formatted(date: .omitted, time: .standard))")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                        
+                        Button {
+                            let loc = locationManager.location?.coordinate ?? CLLocationCoordinate2D(latitude: 29.9792, longitude: 31.1342)
+                            speedBumpManager.rescan(around: loc)
+                        } label: {
+                            HStack {
+                                Image(systemName: "arrow.clockwise")
+                                Text(speedBumpManager.isLoading ? "Scanning..." : "Re-scan / Refresh Area")
+                            }
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.blue)
+                        }
+                        .disabled(speedBumpManager.isLoading)
+                    }
                 }
                 
                 Section(header: Text("Map Type")) {
@@ -1900,37 +2858,98 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Elevation Color Utility
+
+struct ElevationColorUtility {
+    static func color(for elevation: Double, minElev: Double, maxElev: Double) -> UIColor {
+        let range = max(maxElev - minElev, 1.0)
+        let normalized = max(0.0, min(1.0, (elevation - minElev) / range))
+        if normalized < 0.33 {
+            let t = CGFloat(normalized / 0.33)
+            return UIColor(red: 0, green: t, blue: 1.0 - t, alpha: 1) // Blue -> Cyan
+        } else if normalized < 0.66 {
+            let t = CGFloat((normalized - 0.33) / 0.33)
+            return UIColor(red: t, green: 1.0, blue: 0, alpha: 1) // Cyan/Green -> Yellow
+        } else {
+            let t = CGFloat((normalized - 0.66) / 0.34)
+            return UIColor(red: 1.0, green: 1.0 - t, blue: 0, alpha: 1) // Yellow -> Red
+        }
+    }
+}
+
 // MARK: - Elevation Graph
 
 struct ElevationGraphView: View {
     let profile: [ElevationPoint]
     
     var body: some View {
+        let minElev = profile.map { $0.elevation }.min() ?? 0
+        let maxElev = profile.map { $0.elevation }.max() ?? 0
+        let maxDist = profile.last?.distance ?? 1.0
+        
+        // Build synchronized color gradient matching the exact route line colors along distance
+        let stops: [Gradient.Stop] = profile.map { point in
+            let loc = maxDist > 0 ? point.distance / maxDist : 0
+            let uiCol = ElevationColorUtility.color(for: point.elevation, minElev: minElev, maxElev: maxElev)
+            return Gradient.Stop(color: Color(uiCol), location: CGFloat(loc))
+        }
+        let lineGradient = LinearGradient(
+            stops: stops.isEmpty ? [Gradient.Stop(color: .cyan, location: 0)] : stops,
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+        
+        let areaStops: [Gradient.Stop] = profile.map { point in
+            let loc = maxDist > 0 ? point.distance / maxDist : 0
+            let uiCol = ElevationColorUtility.color(for: point.elevation, minElev: minElev, maxElev: maxElev).withAlphaComponent(0.35)
+            return Gradient.Stop(color: Color(uiCol), location: CGFloat(loc))
+        }
+        let areaGradient = LinearGradient(
+            stops: areaStops.isEmpty ? [Gradient.Stop(color: .cyan.opacity(0.3), location: 0)] : areaStops,
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+        
         VStack(alignment: .leading, spacing: 4) {
-            Text("Elevation")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(.white.opacity(0.8))
+            HStack {
+                HStack(spacing: 4) {
+                    Image(systemName: "mountain.2.fill")
+                        .font(.system(size: 10))
+                    Text("Elevation Profile")
+                        .font(.system(size: 12, weight: .bold))
+                }
+                .foregroundColor(.white.opacity(0.9))
+                Spacer()
+                Text("Min: \(Int(minElev))m · Max: \(Int(maxElev))m")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.white.opacity(0.7))
+            }
             
             Chart(profile) { point in
                 LineMark(
                     x: .value("Distance", point.distance),
                     y: .value("Elevation", point.elevation)
                 )
-                .foregroundStyle(.blue)
+                .foregroundStyle(lineGradient)
+                .lineStyle(StrokeStyle(lineWidth: 2.5))
                 
                 AreaMark(
                     x: .value("Distance", point.distance),
                     y: .value("Elevation", point.elevation)
                 )
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [.blue.opacity(0.5), .blue.opacity(0.0)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
+                .foregroundStyle(areaGradient)
             }
-            .chartXAxis(.hidden)
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                    if let dist = value.as(Double.self) {
+                        AxisValueLabel {
+                            Text(formatDistKm(dist))
+                                .foregroundStyle(.white.opacity(0.5))
+                                .font(.system(size: 9))
+                        }
+                    }
+                }
+            }
             .chartYAxis {
                 AxisMarks(position: .leading) { _ in
                     AxisValueLabel()
@@ -1940,6 +2959,14 @@ struct ElevationGraphView: View {
             }
             // Domain starts at min elevation to exaggerate the curve like Strava
             .chartYScale(domain: .automatic(includesZero: false))
+        }
+    }
+    
+    private func formatDistKm(_ meters: Double) -> String {
+        if meters >= 1000 {
+            return String(format: "%.0f km", meters / 1000)
+        } else {
+            return "\(Int(meters))m"
         }
     }
 }
@@ -1967,7 +2994,7 @@ final class ParticleEngine {
     /// of freezing the field (the old code skipped any frame over 100 ms).
     private let maxStep = 1.0 / 30.0
 
-    func update(at date: Date, size: CGSize, grid: [WeatherData]) {
+    func update(at date: Date, size: CGSize, grid: [WeatherData], mapBearing: Double) {
         guard size.width > 0, size.height > 0, grid.count == 9 else { return }
 
         if particles.isEmpty || seededSize != size {
@@ -1997,8 +3024,9 @@ final class ParticleEngine {
 
             // Meteorological direction is where the wind comes from; -180 turns
             // it into the heading it blows towards, -90 converts a compass
-            // bearing into screen space (y grows downwards).
-            let radians = (direction - 180 - 90) * .pi / 180.0
+            // bearing into screen space (y grows downwards). We also subtract
+            // mapBearing so the particles flow correctly when the map is rotated.
+            let radians = (direction - 180 - 90 - mapBearing) * .pi / 180.0
             let velocity = speed * pointsPerSecondPerKmh
 
             particles[i].x += cos(radians) * velocity * dt
@@ -2053,17 +3081,18 @@ struct WindOverlayView: View {
     // for SwiftUI to observe.
     @State private var engine = ParticleEngine()
     var windGrid: [WeatherData]
+    var mapBearing: Double
 
     var body: some View {
         TimelineView(.animation) { timeline in
             Canvas { context, size in
                 // Advancing the simulation inside the draw pass keeps it in
                 // lockstep with the frame clock.
-                engine.update(at: timeline.date, size: size, grid: windGrid)
+                engine.update(at: timeline.date, size: size, grid: windGrid, mapBearing: mapBearing)
 
                 for particle in engine.particles {
                     let opacity = sin((particle.life / particle.maxLife) * .pi)
-                    let radians = (particle.localDir - 180 - 90) * .pi / 180.0
+                    let radians = (particle.localDir - 180 - 90 - mapBearing) * .pi / 180.0
                     let tailLength = particle.localSpeed * 1.5
 
                     let head = CGPoint(x: particle.x, y: particle.y)
